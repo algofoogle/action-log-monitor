@@ -123,7 +123,7 @@ class Log:
     def added(self):
         return self.total - self.reported
 
-    def summarize(self, period, elapsed, numbered, paths=False, tail=False, cap=None):
+    def summarize(self, period, elapsed, numbered, paths=False, tail=False, cap=None, event=None):
         if not self.ready:
             status = f"unavailable ({self.unavailable})" if self.unavailable else "waiting for file"
             if not self.unavailable and self.note:
@@ -131,9 +131,15 @@ class Log:
             print(f"  {self.label} | {status}")
             return
 
+        source = single_line(self.display_path or str(self.path))
+        heading = f"{event} {source}" if event else f"{self.label} | {source}"
+        if event and not self.count and not tail:
+            print(f"  {heading} | waiting for output")
+            return
+
         recent = self.added * 60 / period
         overall = self.total * 60 / elapsed
-        print(f"  {self.label} | {single_line(self.display_path or str(self.path))} | {self.count} lines (+{self.added})"
+        print(f"  {heading} | {self.count} lines (+{self.added})"
               f" | {recent:.2f} lines/min since last heartbeat | {overall:.2f} lines/min overall")
         size = len(self.lines) if tail else min(len(self.lines), self.added + 1)
         if cap is not None:
@@ -413,23 +419,22 @@ def monitor_sequence(root, expressions, heartbeat, target, timeout, limit, numbe
                 print("  Waiting for a matching sequence log.")
             shown = set()
             if handoff and not stopping:
-                print("  Handoff from")
                 for log in handoff:
-                    log.summarize(period, elapsed, numbered, paths, tail=True)
+                    log.summarize(period, elapsed, numbered, paths, tail=True, event="Handoff from")
                     shown.add(log)
             for log in logs:
                 if stopping:
                     if final_snapshots == "all" or log.added or log in new or log in foreground:
-                        print("  Final snapshot")
-                        log.summarize(period, elapsed, numbered, paths, tail=True)
+                        log.summarize(period, elapsed, numbered, paths, tail=True, event="Final snapshot for")
                 elif log in foreground or log in new or log in first_output or log.added:
                     if log in shown:
                         continue
-                    if log in new:
-                        print("  Discovered")
                     if log in foreground:
-                        print("  Now following" if log not in active else "  Following")
-                    log.summarize(period, elapsed, numbered, paths, cap=None if log in foreground else 3)
+                        event = "Following" if log in active else "Now following"
+                    else:
+                        event = "Discovered" if log in new else "Updated"
+                    log.summarize(period, elapsed, numbered, paths,
+                                  cap=None if log in foreground else 3, event=event)
             announced.update(log for log in logs if log.count)
             active = foreground
             last_total = total

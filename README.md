@@ -164,7 +164,8 @@ foreground view.
 Each scan finds all matching files still on disk, including stages that
 started and finished between polls. Each known file has its own read cursor.
 A later stage takes over the foreground, and the outgoing stage gets a
-handoff snapshot. Later writes to older logs still count and can appear in
+handoff snapshot. Each sequence event names its source file on the same
+line. An empty new log displays `waiting for output`. Later writes to older logs still count and can appear in
 subsequent updates. `trigger-lines` uses the total growth across sequence
 files. `finder-timeout-seconds` limits the wait for the first matching file.
 
