@@ -1,0 +1,69 @@
+name: LibreLane progress demo
+
+on:
+  workflow_dispatch:
+    inputs:
+      quick:
+        description: Compress the two-hour demo to three minutes
+        type: boolean
+        default: false
+
+      snapshot_lines:
+        description: Maximum snapshot lines per log file
+        type: number
+        default: 10
+      trigger_lines:
+        description: New flow.log lines that trigger an early heartbeat (0 disables)
+        type: number
+        default: 120
+      show_line_numbers:
+        description: Prefix snapshot lines with their source line numbers
+        type: boolean
+        default: true
+
+      flow_only_snapshots:
+        description: Show excerpts only from flow.log (keep all counts and rates)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  harden:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 130
+    env:
+      DEMO_TIME_SCALE: ${{ inputs.quick && '0.025' || '1' }}
+      DEMO_RUN_DIR: runs/demo-${{ github.run_id }}-${{ github.run_attempt }}
+
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: LibreLane live progress
+        id: progress
+        background: true
+        continue-on-error: true
+        uses: ./
+        with:
+          log: ${{ env.DEMO_RUN_DIR }}/flow.log
+          warning-log: ${{ env.DEMO_RUN_DIR }}/warning.log
+          error-log: ${{ env.DEMO_RUN_DIR }}/error.log
+          trigger-seconds: ${{ inputs.quick && '3' || '120' }}
+          snapshot-lines: ${{ inputs.snapshot_lines }}
+          diagnostic-snapshot-lines: ${{ inputs.flow_only_snapshots && '0' || inputs.snapshot_lines }}
+          show-line-numbers: ${{ inputs.show_line_numbers }}
+          trigger-lines: ${{ inputs.trigger_lines }}
+
+      - name: Mock LibreLane hardening
+        run: python3 -u .github/scripts/mock_flow.py
+
+      - name: Stop progress watcher
+        cancel: progress
+
+      - name: Upload mock LibreLane logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: mock-librelane-logs-${{ github.run_attempt }}
+          path: ${{ env.DEMO_RUN_DIR }}/*.log

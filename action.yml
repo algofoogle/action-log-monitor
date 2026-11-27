@@ -1,0 +1,80 @@
+name: Action Log Monitor
+description: Summarise live log files in a GitHub Actions background workflow step
+inputs:
+  log:
+    description: 'Primary log path. Supply this or log-finder.'
+    required: false
+    default: ''
+  log-finder:
+    description: 'Bash path finder for the primary log.'
+    required: false
+    default: ''
+  warning-log:
+    description: 'Optional warning log path.'
+    required: false
+    default: ''
+  warning-log-finder:
+    description: 'Bash path finder for the warning log.'
+    required: false
+    default: ''
+  error-log:
+    description: 'Optional error log path.'
+    required: false
+    default: ''
+  error-log-finder:
+    description: 'Bash path finder for the error log.'
+    required: false
+    default: ''
+  trigger-seconds:
+    description: 'Maximum normal interval between heartbeats.'
+    required: false
+    default: '120'
+  trigger-lines:
+    description: 'New primary lines that trigger an early heartbeat. Zero disables.'
+    required: false
+    default: '120'
+  snapshot-lines:
+    description: 'Maximum primary excerpt lines per heartbeat.'
+    required: false
+    default: '10'
+  diagnostic-snapshot-lines:
+    description: 'Maximum excerpt lines per diagnostic log. Defaults to snapshot-lines.'
+    required: false
+    default: ''
+  show-line-numbers:
+    description: 'Prefix excerpts with source line numbers.'
+    required: false
+    default: 'true'
+  finder-timeout-seconds:
+    description: 'Overall wait for each log. Zero waits indefinitely.'
+    required: false
+    default: '0'
+  stop-pattern:
+    description: 'Python regex matched against newly read primary lines.'
+    required: false
+    default: ''
+  stop-file:
+    description: 'Exit successfully when this marker file exists.'
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Watch log files
+      shell: bash
+      env:
+        LW_LOG: ${{ inputs.log }}
+        LW_LOG_FINDER: ${{ inputs.log-finder }}
+        LW_WARNING_LOG: ${{ inputs.warning-log }}
+        LW_WARNING_LOG_FINDER: ${{ inputs.warning-log-finder }}
+        LW_ERROR_LOG: ${{ inputs.error-log }}
+        LW_ERROR_LOG_FINDER: ${{ inputs.error-log-finder }}
+        LW_TRIGGER_SECONDS: ${{ inputs.trigger-seconds }}
+        LW_TRIGGER_LINES: ${{ inputs.trigger-lines }}
+        LW_SNAPSHOT_LINES: ${{ inputs.snapshot-lines }}
+        LW_DIAGNOSTIC_SNAPSHOT_LINES: ${{ inputs.diagnostic-snapshot-lines }}
+        LW_SHOW_LINE_NUMBERS: ${{ inputs.show-line-numbers }}
+        LW_FINDER_TIMEOUT_SECONDS: ${{ inputs.finder-timeout-seconds }}
+        LW_STOP_PATTERN: ${{ inputs.stop-pattern }}
+        LW_STOP_FILE: ${{ inputs.stop-file }}
+      run: exec python3 -u "$GITHUB_ACTION_PATH/watch.py"
