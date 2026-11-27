@@ -50,19 +50,31 @@ Use separate invocations to run both modes in the same job.
 | `trigger-seconds` | `120` | Normal heartbeat interval in seconds. Minimum 1. |
 | `trigger-lines` | `120` | Report early after this many new lines in the primary log or across the sequence. Use `0` to disable the line-count trigger. |
 | `snapshot-lines` | `10` | Maximum excerpt lines per primary or sequence log. Some sequence discovery excerpts are capped at three lines. Use `0` for counts and rates only. |
+| `overlap-lines` | `1` | Previously reported lines to include in regular excerpts. Set to `0` for new lines only. Handoff and final tails do not use overlap. |
 | `diagnostic-snapshot-lines` | Same as `snapshot-lines` | Per-file excerpt limit for warning and error logs. Use `0` for counts and rates only. |
 | `show-line-numbers` | `true` | Prefix each excerpt with its source line number. |
 | `show-log-paths` | `false` | Prefix each excerpt with its source path, before the line number when enabled. Sequence paths are relative to the sequence root. |
 | `finder-timeout-seconds` | `0` | Time from monitor start to find each configured file in file mode or the first matching file in sequence mode. Zero waits indefinitely. Individual Bash finder attempts have a separate five-second limit. |
 | `stop-pattern` | Omitted | Stop on a regex match in newly read primary or sequence lines, including lines omitted from excerpts. |
 | `stop-file` | Omitted | Stop and take a final snapshot when this marker file appears. |
-| `final-snapshots` | `changed` | In sequence mode, report new or changed files and the foreground group on explicit stop. Use `all` to include every matched file. |
+| `final-snapshots` | `changed` | In sequence mode, report new or changed files and the foreground group on explicit stop. Use `all` to include every matched file or `foreground` to include only foreground logs. |
+| `final-snapshot-lines` | Normal excerpt limit | Shutdown tail length per file. Set to `0` for final counts only. |
+| `final-extra-logs` | Omitted | Additional paths read at shutdown. Use one per line in workflow YAML or a YAML array in a config file. |
 
-The monitor checks files once a second. Regular excerpts show new lines plus
-one prior line for continuity, up to the configured limit. A quiet log
-repeats its last line. Per-minute rates use actual elapsed time. Discovery
-and handoff can also produce updates in sequence mode. On explicit stop,
-the final read includes an unterminated last line.
+The monitor checks files once a second. Regular excerpts show new lines
+plus up to `overlap-lines` previously reported lines, bounded by the
+excerpt limit. A quiet log shows up to the configured overlap.
+Per-minute rates use actual elapsed time. Elapsed time is also
+displayed in hours, minutes and seconds. In sequence mode, foreground
+and handoff summaries show how long a file has been in the foreground
+as observed by the monitor. This is measured at poll time.
+
+For a lean background step, set `snapshot-lines: '0'`. All primary and
+sequence excerpts are suppressed, including handoff tails. Final tails also stay hidden unless you set a
+separate `final-snapshot-lines` limit.
+Warning and error excerpts inherit that limit unless you override
+`diagnostic-snapshot-lines`. Counts, rates and event headings still appear.
+On explicit stop, the final count includes an unterminated last line.
 
 ## Discover a log path
 
@@ -282,6 +294,8 @@ the ALM repository. Keep your normal project checkout before this step.
 Use `@alm/templates/tiny-tapeout-overview.yml` for `flow.log` or
 `@alm/templates/tiny-tapeout-tools.yml` for detailed tool logs, including
 RC extraction corners. The tools template excludes nested STA corner logs.
+Use `@alm/templates/tiny-tapeout-steps.yml` for counts and timings during
+the run and long tails at shutdown.
 For other LibreLane projects with the same log layout, override
 `sequence-root` or `log` with the path for your workflow.
 
@@ -344,7 +358,8 @@ the workspace.
 
 ### Config format and overrides
 
-In a config file, `sequence-patterns` and `sequence-sort` can be YAML
+In a config file, `sequence-patterns`, `sequence-sort` and
+`final-extra-logs` can be YAML
 sequences with native comments or multiline strings. Other settings use
 scalar values. Single-quote regexes in sequences to preserve backslashes.
 
@@ -369,7 +384,7 @@ files from sources you trust, especially if they supply Bash finders.
 ALM only needs PyYAML when reading a config file. If the runner's Python
 does not have it, the action installs it in a temporary virtual environment.
 
-## Full Tiny Tapeout workflow with both templates
+## Full Tiny Tapeout workflow with all three templates
 
 This complete `.github/workflows/gds.yaml` example runs the Build GDS job
 for a SKY130 Tiny Tapeout project. Keep your project's shuttle tag and
@@ -413,6 +428,15 @@ jobs:
           config-file: '@alm/templates/tiny-tapeout-tools.yml'
           stop-file: ${{ env.ALM_DONE }}
 
+      - name: LibreLane progress and final tails
+        id: librelane_final
+        uses: algofoogle/action-log-monitor@v0p2 # or whichever version tag is newest
+        background: true
+        continue-on-error: true
+        with:
+          config-file: '@alm/templates/tiny-tapeout-steps.yml'
+          stop-file: ${{ env.ALM_DONE }}
+
       - name: Build GDS
         uses: TinyTapeout/tt-gds-action@ttsky26d
         with:
@@ -423,10 +447,17 @@ jobs:
         run: touch -- "$ALM_DONE"
 
       - name: Wait for final log snapshots
-        wait: [librelane_overview, librelane_tools]
+        wait: [librelane_overview, librelane_tools, librelane_final]
 ```
 
-The overview follows `runs/wokwi/flow.log`. The tool monitor follows the
-sequenced tool logs, including RC extraction and antenna-repair substeps.
-Open either monitor row in the job log. Both stop after the completion marker,
-including on an ordinary Build GDS failure.
+- **LibreLane overview** follows `runs/wokwi/flow.log`.
+- **LibreLane tool progress** shows excerpts from sequenced tool logs,
+  including RC extraction and antenna-repair substeps.
+- **LibreLane progress and final tails** shows counts and timings during
+  the build. At shutdown it prints up to 50 trailing lines per foreground
+  log and per extra file (`flow.log`, `warning.log` and `error.log`).
+  Missing extra files are listed as unavailable.
+
+Open any monitor row in the job log. All three stop after the completion
+marker, including on an ordinary Build GDS failure. To change the final
+tail length, override `final-snapshot-lines` on the third step.

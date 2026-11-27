@@ -41,6 +41,10 @@ inputs:
     description: 'Maximum primary excerpt lines per heartbeat.'
     required: false
     default: ''
+  overlap-lines:
+    description: 'Previously reported lines to include in regular excerpts. Defaults to 1.'
+    required: false
+    default: ''
   diagnostic-snapshot-lines:
     description: 'Maximum excerpt lines per diagnostic log. Defaults to snapshot-lines.'
     required: false
@@ -74,7 +78,7 @@ inputs:
     required: false
     default: ''
   final-snapshots:
-    description: 'Show changed sequence logs or all sequence logs on explicit stop.'
+    description: 'Choose changed, all or foreground sequence logs on explicit stop.'
     required: false
     default: ''
   sequence-sort:
@@ -83,6 +87,14 @@ inputs:
     default: ''
   sequence-group-by:
     description: 'Capture in sequence-sort that identifies foreground peers.'
+    required: false
+    default: ''
+  final-snapshot-lines:
+    description: 'Shutdown tail length per final log. Defaults to its normal excerpt limit.'
+    required: false
+    default: ''
+  final-extra-logs:
+    description: 'Newline-separated paths to additional logs to read at shutdown.'
     required: false
     default: ''
 runs:
@@ -101,6 +113,7 @@ runs:
         LW_TRIGGER_SECONDS: ${{ inputs.trigger-seconds }}
         LW_TRIGGER_LINES: ${{ inputs.trigger-lines }}
         LW_SNAPSHOT_LINES: ${{ inputs.snapshot-lines }}
+        LW_OVERLAP_LINES: ${{ inputs.overlap-lines }}
         LW_DIAGNOSTIC_SNAPSHOT_LINES: ${{ inputs.diagnostic-snapshot-lines }}
         LW_SHOW_LINE_NUMBERS: ${{ inputs.show-line-numbers }}
         LW_FINDER_TIMEOUT_SECONDS: ${{ inputs.finder-timeout-seconds }}
@@ -112,6 +125,8 @@ runs:
         LW_FINAL_SNAPSHOTS: ${{ inputs.final-snapshots }}
         LW_SEQUENCE_SORT: ${{ inputs.sequence-sort }}
         LW_SEQUENCE_GROUP_BY: ${{ inputs.sequence-group-by }}
+        LW_FINAL_SNAPSHOT_LINES: ${{ inputs.final-snapshot-lines }}
+        LW_FINAL_EXTRA_LOGS: ${{ inputs.final-extra-logs }}
       run: |
         python=python3
         if [[ -n "$LW_CONFIG_FILE" ]] && ! python3 -c 'import yaml' 2>/dev/null; then

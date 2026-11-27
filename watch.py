@@ -48,8 +48,15 @@ def run_finder(finder):
     return Path(paths[0]) if paths else None, None, None
 
 
+def duration(seconds):
+    total = round(seconds)
+    hours, remainder = divmod(total, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{total}s ({hours:02d}h{minutes:02d}m{seconds:02d}s)"
+
+
 class Log:
-    def __init__(self, label, path, finder, limit):
+    def __init__(self, label, path, finder, limit, overlap, final_limit=None):
         self.label = label
         self.path = Path(path) if path else None
         self.finder = finder
@@ -58,7 +65,9 @@ class Log:
         self.note = None
         self.pending = None
         self.retry_at = 0
-        self.lines = deque(maxlen=limit)
+        self.limit = limit
+        self.lines = deque(maxlen=max(limit, final_limit or 0))
+        self.overlap = overlap
         self.offset = self.count = self.total = self.reported = 0
         self.identity = None
         self.display_path = None
@@ -123,7 +132,7 @@ class Log:
     def added(self):
         return self.total - self.reported
 
-    def summarize(self, period, elapsed, numbered, paths=False, tail=False, cap=None, event=None):
+    def summarize(self, period, elapsed, numbered, paths=False, tail=False, cap=None, event=None, foreground_seconds=None, rates=True):
         if not self.ready:
             status = f"unavailable ({self.unavailable})" if self.unavailable else "waiting for file"
             if not self.unavailable and self.note:
@@ -133,17 +142,21 @@ class Log:
 
         source = single_line(self.display_path or str(self.path))
         heading = f"{event} {source}" if event else f"{self.label} | {source}"
+        if foreground_seconds is not None:
+            heading += f" | foreground for {duration(foreground_seconds)}"
         if event and not self.count and not tail:
             print(f"  {heading} | waiting for output")
             return
 
         recent = self.added * 60 / period
         overall = self.total * 60 / elapsed
-        print(f"  {heading} | {self.count} lines (+{self.added})"
-              f" | {recent:.2f} lines/min since last heartbeat | {overall:.2f} lines/min overall")
-        size = len(self.lines) if tail else min(len(self.lines), self.added + 1)
-        if cap is not None:
-            size = min(size, cap)
+        counts = f"{self.count} lines"
+        if rates:
+            counts += (f" (+{self.added}) | {recent:.2f} lines/min since last heartbeat"
+                       f" | {overall:.2f} lines/min overall")
+        print(f"  {heading} | {counts}")
+        size = len(self.lines) if tail else min(len(self.lines), self.added + self.overlap)
+        size = min(size, self.limit if cap is None else cap)
         if size:
             for number, line in enumerate(list(self.lines)[-size:], self.count - size + 1):
                 prefix = single_line(self.display_path or str(self.path)) if paths else ""
@@ -192,6 +205,7 @@ def load_config():
         "trigger-seconds",
         "trigger-lines",
         "snapshot-lines",
+        "overlap-lines",
         "diagnostic-snapshot-lines",
         "show-line-numbers",
         "finder-timeout-seconds",
@@ -201,10 +215,12 @@ def load_config():
         "sequence-patterns",
         "show-log-paths",
         "final-snapshots",
+        "final-snapshot-lines",
+        "final-extra-logs",
         "sequence-sort",
         "sequence-group-by",
     }
-    lists = {"sequence-patterns", "sequence-sort"}
+    lists = {"sequence-patterns", "sequence-sort", "final-extra-logs"}
     overrides = {key for key in allowed if option(key.upper().replace("-", "_"))}
     for key, value in data.items():
         if key not in allowed:
@@ -240,13 +256,13 @@ def integer(name, default, minimum=0):
     return value
 
 
-def configured_log(label, key, limit, required=False):
+def configured_log(label, key, limit, overlap, final_limit, required=False):
     path, finder = option(key), option(key + "_FINDER")
     if (path and finder) or (required and not (path or finder)):
         name = key.lower().replace("_", "-")
         raise ValueError(f"specify {'exactly' if required else 'at most'} one of {name} and {name}-finder")
     if path or finder:
-        return Log(label, path, finder, limit)
+        return Log(label, path, finder, limit, overlap, final_limit)
     return None
 
 
@@ -324,7 +340,7 @@ class SequenceOrder:
         return [ranked[-1][2] if ranked else newest]
 
 
-def scan_sequence(root, patterns, known, limit, ordering):
+def scan_sequence(root, patterns, known, limit, overlap, ordering, final_limit):
     candidates = []
     for directory, _, files in os.walk(root):
         for filename in files:
@@ -360,7 +376,7 @@ def scan_sequence(root, patterns, known, limit, ordering):
         candidates.sort(key=lambda item: (item[0] is None, item[0] or (), item[1], item[2]))
     added = []
     for order, _, relative, path in candidates:
-        log = Log("sequence", path, None, limit)
+        log = Log("sequence", path, None, limit, overlap, final_limit)
         log.ready = True
         log.display_path = relative
         # Unnumbered logs advance in discovery order.
@@ -370,14 +386,35 @@ def scan_sequence(root, patterns, known, limit, ordering):
     return added
 
 
-def monitor_sequence(root, expressions, heartbeat, target, timeout, limit, numbered, paths,
-                     pattern, marker, final_snapshots):
+def summarize_extra_logs(extras, shown, limit, numbered, paths):
+    seen = {log.path.resolve() for log in shown if log.ready}
+    for path in extras:
+        resolved = path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        log = Log("extra", path, None, limit, 0)
+        try:
+            log.ready = path.is_file()
+            if log.ready:
+                log.poll(final=True)
+        except OSError as error:
+            print(f"  Final snapshot for {single_line(str(path))} | {single_line(str(error))}")
+            continue
+        if log.identity is None:
+            print(f"  Final snapshot for {single_line(str(path))} | file unavailable")
+            continue
+        log.summarize(1, 1, numbered, paths, tail=True, event="Final snapshot for", rates=False)
+
+
+def monitor_sequence(root, expressions, heartbeat, target, timeout, limit, overlap, numbered, paths,
+                     pattern, marker, final_snapshots, final_limit, extras):
     patterns = [re.compile(line.strip()) for line in expressions.splitlines() if line.strip()]
     if not patterns:
         raise ValueError("sequence-patterns must contain at least one regex")
     ordering = SequenceOrder(patterns, option("SEQUENCE_SORT"), option("SEQUENCE_GROUP_BY").strip())
     known = {}
-    active = []
+    active = {}
     announced = set()
     started = last_report = time.monotonic()
     last_total = 0
@@ -385,7 +422,7 @@ def monitor_sequence(root, expressions, heartbeat, target, timeout, limit, numbe
 
     while True:
         stopping = marker is not None and marker.is_file()
-        new = scan_sequence(root, patterns, known, limit, ordering)
+        new = scan_sequence(root, patterns, known, limit, overlap, ordering, final_limit)
         if ordering.keys:
             entries = sorted(known.values(), key=cmp_to_key(ordering.compare_entries))
             foreground = ordering.foreground(entries, known[next(reversed(known))][2] if known else None)
@@ -412,7 +449,7 @@ def monitor_sequence(root, expressions, heartbeat, target, timeout, limit, numbe
         early = target and delta >= target
         if new or first_output or stopping or failed or period >= heartbeat or early:
             timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
-            print(f"{timestamp} | watcher elapsed {elapsed:.0f}s | sequence {total} lines (+{delta})"
+            print(f"{timestamp} | monitor elapsed {duration(elapsed)} | sequence {total} lines (+{delta})"
                   f" | {60 * delta / period:.2f} lines/min since last heartbeat"
                   f" | {60 * total / elapsed:.2f} lines/min overall")
             if not logs:
@@ -420,12 +457,17 @@ def monitor_sequence(root, expressions, heartbeat, target, timeout, limit, numbe
             shown = set()
             if handoff and not stopping:
                 for log in handoff:
-                    log.summarize(period, elapsed, numbered, paths, tail=True, event="Handoff from")
+                    log.summarize(period, elapsed, numbered, paths, tail=True, event="Handoff from",
+                                  foreground_seconds=now - active[log])
                     shown.add(log)
             for log in logs:
                 if stopping:
-                    if final_snapshots == "all" or log.added or log in new or log in foreground:
-                        log.summarize(period, elapsed, numbered, paths, tail=True, event="Final snapshot for")
+                    if (log in foreground or final_snapshots == "all"
+                            or (final_snapshots == "changed" and (log.added or log in new or log in handoff))):
+                        log.summarize(period, elapsed, numbered, paths, tail=True, cap=final_limit,
+                                      event="Final snapshot for",
+                                      foreground_seconds=now - active[log] if log in active else None)
+                        shown.add(log)
                 elif log in foreground or log in new or log in first_output or log.added:
                     if log in shown:
                         continue
@@ -434,17 +476,19 @@ def monitor_sequence(root, expressions, heartbeat, target, timeout, limit, numbe
                     else:
                         event = "Discovered" if log in new else "Updated"
                     log.summarize(period, elapsed, numbered, paths,
-                                  cap=None if log in foreground else 3, event=event)
+                                  cap=None if log in foreground else min(3, limit), event=event,
+                                  foreground_seconds=now - active.get(log, now) if log in foreground else None)
             announced.update(log for log in logs if log.count)
-            active = foreground
+            active = {log: active.get(log, now) for log in foreground}
             last_total = total
             last_report = now
             if failed:
                 print(f"No sequence log found within {timeout}s.")
                 return 1
             if stopping:
+                summarize_extra_logs(extras, shown, limit if final_limit is None else final_limit, numbered, paths)
                 reason = "a sequence log matched stop-pattern" if matched else "stop-file appeared"
-                print(f"Watcher stopped because {reason}.")
+                print(f"Monitor stopped because {reason}.")
                 return 0
         time.sleep(POLL_SECONDS)
 
@@ -454,6 +498,9 @@ def monitor(pool):
     target = integer("TRIGGER_LINES", 120)
     timeout = integer("FINDER_TIMEOUT_SECONDS", 0)
     limit = integer("SNAPSHOT_LINES", 10)
+    overlap = integer("OVERLAP_LINES", 1)
+    final_limit = integer("FINAL_SNAPSHOT_LINES", limit) if option("FINAL_SNAPSHOT_LINES") else None
+    extras = [Path(line.strip()) for line in option("FINAL_EXTRA_LOGS").splitlines() if line.strip()]
     diagnostic_limit = integer("DIAGNOSTIC_SNAPSHOT_LINES", limit)
     numbered = boolean("SHOW_LINE_NUMBERS", "true")
     paths = boolean("SHOW_LOG_PATHS", "false")
@@ -461,24 +508,24 @@ def monitor(pool):
     marker = Path(option("STOP_FILE")) if option("STOP_FILE") else None
     root, expressions = option("SEQUENCE_ROOT"), option("SEQUENCE_PATTERNS")
     final_snapshots = option("FINAL_SNAPSHOTS", "changed")
-    if final_snapshots not in ("changed", "all"):
-        raise ValueError("final-snapshots must be changed or all")
+    if final_snapshots not in ("changed", "all", "foreground"):
+        raise ValueError("final-snapshots must be changed, all or foreground")
     if root or expressions:
         if not root or not expressions:
             raise ValueError("sequence mode requires sequence-root and sequence-patterns")
         if any(option(key + suffix) for key in ("LOG", "WARNING_LOG", "ERROR_LOG")
                for suffix in ("", "_FINDER")):
             raise ValueError("use a separate action step for file mode and sequence mode")
-        return monitor_sequence(Path(root), expressions, heartbeat, target, timeout, limit,
-                                numbered, paths, pattern, marker, final_snapshots)
+        return monitor_sequence(Path(root), expressions, heartbeat, target, timeout, limit, overlap,
+                                numbered, paths, pattern, marker, final_snapshots, final_limit, extras)
 
     if option("SEQUENCE_SORT") or option("SEQUENCE_GROUP_BY"):
         raise ValueError("sequence-sort and sequence-group-by require sequence mode")
 
-    primary = configured_log("primary", "LOG", limit, required=True)
+    primary = configured_log("primary", "LOG", limit, overlap, final_limit, required=True)
     diagnostics = (
-        configured_log("warning", "WARNING_LOG", diagnostic_limit),
-        configured_log("error", "ERROR_LOG", diagnostic_limit),
+        configured_log("warning", "WARNING_LOG", diagnostic_limit, overlap, final_limit),
+        configured_log("error", "ERROR_LOG", diagnostic_limit, overlap, final_limit),
     )
     logs = [primary, *(log for log in diagnostics if log is not None)]
     started = last_report = time.monotonic()
@@ -517,15 +564,17 @@ def monitor(pool):
             elapsed = max(now - started, 1e-9)
             timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
             quiet = f" | last primary output observed {now - last_output:.0f}s ago" if last_output is not None else ""
-            print(f"{timestamp} | watcher elapsed {elapsed:.0f}s{quiet}")
+            print(f"{timestamp} | monitor elapsed {duration(elapsed)}{quiet}")
             for log in logs:
-                log.summarize(max(period, 1e-9), elapsed, numbered, paths, tail=bool(stop_reason))
+                log.summarize(max(period, 1e-9), elapsed, numbered, paths, tail=bool(stop_reason),
+                              cap=final_limit if stop_reason else None)
             last_report = now
             if failed:
-                print("Watcher stopped because the primary log is unavailable.")
+                print("Monitor stopped because the primary log is unavailable.")
                 return 1
             if stop_reason:
-                print(f"Watcher stopped because {stop_reason}.")
+                summarize_extra_logs(extras, logs, limit if final_limit is None else final_limit, numbered, paths)
+                print(f"Monitor stopped because {stop_reason}.")
                 return 0
         time.sleep(POLL_SECONDS)
 
@@ -539,7 +588,7 @@ def main():
         with ThreadPoolExecutor(max_workers=3) as pool:
             return monitor(pool)
     except (OSError, ValueError, re.error) as error:
-        print(f"Watcher error | {single_line(str(error))}")
+        print(f"Monitor error | {single_line(str(error))}")
         return 1
 
 
