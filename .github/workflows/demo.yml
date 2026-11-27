@@ -13,7 +13,7 @@ on:
         type: number
         default: 10
       trigger_lines:
-        description: New flow.log lines that trigger an early heartbeat (0 disables)
+        description: New monitored lines that trigger an early heartbeat (0 disables)
         type: number
         default: 120
       show_line_numbers:
@@ -34,6 +34,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 130
     env:
+      MONITOR_DONE: ${{ runner.temp }}/alm-${{ github.run_id }}-${{ github.run_attempt }}.done
       DEMO_TIME_SCALE: ${{ inputs.quick && '0.025' || '1' }}
       DEMO_RUN_DIR: runs/demo-${{ github.run_id }}-${{ github.run_attempt }}
 
@@ -54,16 +55,38 @@ jobs:
           diagnostic-snapshot-lines: ${{ inputs.flow_only_snapshots && '0' || inputs.snapshot_lines }}
           show-line-numbers: ${{ inputs.show_line_numbers }}
           trigger-lines: ${{ inputs.trigger_lines }}
+          stop-file: ${{ env.MONITOR_DONE }}
+
+      - name: LibreLane tool progress
+        id: tools
+        background: true
+        continue-on-error: true
+        uses: ./
+        with:
+          sequence-root: ${{ env.DEMO_RUN_DIR }}
+          sequence-patterns: |
+            ^(?P<stage>\d+)-([^/]+)/\2\.log$
+          trigger-seconds: ${{ inputs.quick && '3' || '120' }}
+          trigger-lines: ${{ inputs.trigger_lines }}
+          snapshot-lines: ${{ inputs.snapshot_lines }}
+          show-line-numbers: ${{ inputs.show_line_numbers }}
+          show-log-paths: 'true'
+          final-snapshots: all
+          stop-file: ${{ env.MONITOR_DONE }}
 
       - name: Mock LibreLane hardening
         run: python3 -u .github/scripts/mock_flow.py
 
-      - name: Stop progress watcher
-        cancel: progress
+      - name: Signal end of build
+        if: ${{ !cancelled() }}
+        run: touch -- "$MONITOR_DONE"
+
+      - name: Wait for final snapshots
+        wait: [progress, tools]
 
       - name: Upload mock LibreLane logs
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
         with:
           name: mock-librelane-logs-${{ github.run_attempt }}
-          path: ${{ env.DEMO_RUN_DIR }}/*.log
+          path: ${{ env.DEMO_RUN_DIR }}/**/*.log

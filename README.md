@@ -98,3 +98,116 @@ logs after the build. The demo uses the checked-out action via `uses: ./`.
 To let other repositories call the action, make the action repository
 accessible to those workflows and publish a ref such as `v1`. Use that ref
 in place of the placeholder in the quick start.
+
+## Follow a sequence of tool logs
+
+Use a second background step for detailed tool output when your workflow
+already has a monitor for its run-wide log. You can also use sequence mode
+on its own. Each invocation gets an independently expandable log in the
+GitHub Actions job. For example, group STA logs in one step and general
+tool output in another by giving them different patterns.
+
+```yaml
+- name: LibreLane overview
+  id: overview
+  uses: OWNER/action-log-monitor@v1
+  background: true
+  continue-on-error: true
+  with:
+    log: runs/wokwi/flow.log
+    warning-log: runs/wokwi/warning.log
+    error-log: runs/wokwi/error.log
+    stop-file: ${{ runner.temp }}/alm-${{ github.run_id }}-${{ github.run_attempt }}.done
+
+- name: LibreLane tool progress
+  id: tools
+  uses: OWNER/action-log-monitor@v1
+  background: true
+  continue-on-error: true
+  with:
+    sequence-root: runs/wokwi
+    sequence-patterns: |
+      ^(?P<stage>\d+)-([^/]+)/\2\.log$
+      ^(?P<stage>\d+)-[^/]+/(?P<substage>\d+)-([^/]+)/\3\.log$
+      ^(?P<stage>\d+)-[^/]+/[^/]+/(?:sta|rcx)\.log$
+    show-log-paths: 'true'
+    final-snapshots: all
+    stop-file: ${{ runner.temp }}/alm-${{ github.run_id }}-${{ github.run_attempt }}.done
+
+# Keep the existing Tiny Tapeout Build GDS step here.
+
+- name: Signal end of hardening
+  if: ${{ !cancelled() }}
+  env:
+    ALM_DONE: ${{ runner.temp }}/alm-${{ github.run_id }}-${{ github.run_attempt }}.done
+  run: touch -- "$ALM_DONE"
+
+- name: Wait for final log snapshots
+  wait: [overview, tools]
+```
+
+Supply both `sequence-root` and `sequence-patterns` for sequence mode.
+Match one Python regex per line against the entire relative path, with
+`/` separators. Optional numeric groups named `stage` and `substage`
+order newly discovered stages and substages. Logs in the same numbered
+stage remain peers. With no stage group, files advance in discovery order,
+with modification time and path breaking ties within a scan. When combining
+numbered and unnumbered patterns, numbered stages take precedence for the
+foreground view.
+
+Each scan finds all matching files still on disk, including stages that
+started and finished between polls. Each known file has its own read cursor.
+A later stage takes over the foreground, and the outgoing stage gets a
+handoff snapshot. Later writes to older logs still count and can appear in
+subsequent updates. `trigger-lines` uses the total growth across sequence
+files. `finder-timeout-seconds` limits the wait for the first matching file.
+
+Set `show-log-paths: 'true'` in either mode to put the path before the source
+line number on each excerpt. Sequence paths are relative to the root.
+
+When the producer has exited and flushed its logs, a shared `stop-file`
+lets each monitor scan and read once more, including a final line without a
+newline. In sequence mode, `final-snapshots: changed` (the default) shows
+newly discovered or changed files and the foreground stage.
+`final-snapshots: all` shows the final tail of every matched file.
+A `stop-pattern` can also end sequence mode when any matched log contains
+the pattern. Use a completion marker for a final read after the producer
+has closed its files. For workflows that do not need a final snapshot,
+the usual `cancel:` step is enough.
+
+### Custom sequence sorting
+
+Use named Python regex captures with `sequence-sort`. Put one
+`capture type direction` directive on each line, from most to least
+significant. For example:
+
+```yaml
+sequence-patterns: |
+  ^(?P<stage>\d+)-(?P<tool>[^/]+)/(?P=tool)\.log$
+  ^(?P<stage>\d+)-[^/]+/(?P<substage>\d+)-(?P<tool>[^/]+)/(?P=tool)\.log$
+  ^(?P<stage>\d+)-[^/]+/(?P<corner>[^/]+)/(?:sta|rcx)\.log$
+sequence-sort: |
+  stage numeric asc
+  substage numeric asc
+  corner text asc
+sequence-group-by: stage
+```
+
+- `numeric` sorts integer captures by value, including signed integers.
+- `text` sorts lexicographically after Unicode case folding.
+- `codepoint` sorts lexicographically by Unicode code point, preserving case.
+- Each key accepts `asc` or `desc`. Missing values sort after present
+  values in either direction. If both are missing, the next key decides.
+  Relative path breaks remaining ties.
+
+Each key must be declared in at least one pattern, and every path uses the
+first matching pattern. A grouped monitor takes its foreground from the
+last present value of the grouping key in that key's declared direction.
+All files with that value are foreground peers, ordered by the sort
+directives. Files without the grouping capture still count and get discovery
+updates. Without grouping, the last sorted file with a captured sort value is
+foreground. If no file has the relevant capture yet, foreground follows
+discovery order.
+
+Omit both options to keep the built-in numeric `stage` and `substage`
+ordering used in the basic LibreLane example.

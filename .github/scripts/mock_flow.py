@@ -54,14 +54,27 @@ def main():
 
         started = time.monotonic()
         timeline = events + [(index * 1200, "Stage", stage) for index, stage in stage_times]
+        tool_log = None
         for second, status, value in sorted(timeline, key=lambda event: event[0]):
             time.sleep(max(0, started + second * scale - time.monotonic()))
             if status == "Stage":
-                (run_dir / value).mkdir()
+                if tool_log is not None:
+                    print("Tool finished", file=tool_log)
+                    tool_log.close()
+                directory = run_dir / value
+                directory.mkdir()
+                tool_log = files.enter_context(
+                    (directory / f"{value.split('-', 1)[1]}.log").open("w", buffering=1)
+                )
                 log(f"Starting {value}")
+            elif status == "OK":
+                line = f"{timestamp()}  Status OK  counter={value}"
+                print(line, file=tool_log)
+                print(line, flush=True)
             else:
                 log(f"Status {status}  counter={value}", status)
 
+        print("Final tool finished", file=tool_log, end="")
         log("Mock flow finished successfully")
 
 

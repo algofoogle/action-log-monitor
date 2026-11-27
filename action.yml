@@ -50,11 +50,35 @@ inputs:
     required: false
     default: '0'
   stop-pattern:
-    description: 'Python regex matched against newly read primary lines.'
+    description: 'Python regex matched against newly read primary or sequence lines.'
     required: false
     default: ''
   stop-file:
     description: 'Exit successfully when this marker file exists.'
+    required: false
+    default: ''
+  sequence-root:
+    description: 'Directory to scan for a sequence of logs.'
+    required: false
+    default: ''
+  sequence-patterns:
+    description: 'Newline-separated Python regexes for paths relative to sequence-root.'
+    required: false
+    default: ''
+  show-log-paths:
+    description: 'Prefix excerpts with their source paths.'
+    required: false
+    default: 'false'
+  final-snapshots:
+    description: 'Show changed sequence logs or all sequence logs on explicit stop.'
+    required: false
+    default: 'changed'
+  sequence-sort:
+    description: 'Newline-separated named capture, sort type and direction.'
+    required: false
+    default: ''
+  sequence-group-by:
+    description: 'Capture in sequence-sort that identifies foreground peers.'
     required: false
     default: ''
 runs:
@@ -77,4 +101,10 @@ runs:
         LW_FINDER_TIMEOUT_SECONDS: ${{ inputs.finder-timeout-seconds }}
         LW_STOP_PATTERN: ${{ inputs.stop-pattern }}
         LW_STOP_FILE: ${{ inputs.stop-file }}
+        LW_SEQUENCE_ROOT: ${{ inputs.sequence-root }}
+        LW_SEQUENCE_PATTERNS: ${{ inputs.sequence-patterns }}
+        LW_SHOW_LOG_PATHS: ${{ inputs.show-log-paths }}
+        LW_FINAL_SNAPSHOTS: ${{ inputs.final-snapshots }}
+        LW_SEQUENCE_SORT: ${{ inputs.sequence-sort }}
+        LW_SEQUENCE_GROUP_BY: ${{ inputs.sequence-group-by }}
       run: exec python3 -u "$GITHUB_ACTION_PATH/watch.py"

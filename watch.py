@@ -3,6 +3,7 @@
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from functools import cmp_to_key
 import os
 from pathlib import Path
 import re
@@ -60,6 +61,7 @@ class Log:
         self.lines = deque(maxlen=limit)
         self.offset = self.count = self.total = self.reported = 0
         self.identity = None
+        self.display_path = None
 
     def resolve(self, pool, now):
         if self.ready or self.unavailable:
@@ -80,7 +82,7 @@ class Log:
             self.pending = pool.submit(run_finder, self.finder)
             self.retry_at = now + FINDER_RETRY_SECONDS
 
-    def poll(self, pattern=None):
+    def poll(self, pattern=None, final=False):
         if not self.ready:
             return False
         try:
@@ -101,9 +103,13 @@ class Log:
                 self.offset = self.count = 0
                 self.identity = identity
             stream.seek(self.offset)
-            for raw in stream:
-                if not raw.endswith(b"\n"):
+            # Read only the bytes present at the start of this poll.
+            remaining = info.st_size - self.offset
+            while remaining > 0:
+                raw = stream.readline(remaining)
+                if not raw or (not final and not raw.endswith(b"\n")):
                     break
+                remaining -= len(raw)
                 self.offset += len(raw)
                 self.count += 1
                 self.total += 1
@@ -117,7 +123,7 @@ class Log:
     def added(self):
         return self.total - self.reported
 
-    def summarize(self, period, elapsed, numbered):
+    def summarize(self, period, elapsed, numbered, paths=False, tail=False, cap=None):
         if not self.ready:
             status = f"unavailable ({self.unavailable})" if self.unavailable else "waiting for file"
             if not self.unavailable and self.note:
@@ -127,12 +133,18 @@ class Log:
 
         recent = self.added * 60 / period
         overall = self.total * 60 / elapsed
-        print(f"  {self.label} | {single_line(str(self.path))} | {self.count} lines (+{self.added})"
+        print(f"  {self.label} | {single_line(self.display_path or str(self.path))} | {self.count} lines (+{self.added})"
               f" | {recent:.2f} lines/min since last heartbeat | {overall:.2f} lines/min overall")
-        size = min(len(self.lines), self.added + 1)
+        size = len(self.lines) if tail else min(len(self.lines), self.added + 1)
+        if cap is not None:
+            size = min(size, cap)
         if size:
             for number, line in enumerate(list(self.lines)[-size:], self.count - size + 1):
-                prefix = f"{number}: " if numbered else ""
+                prefix = single_line(self.display_path or str(self.path)) if paths else ""
+                if numbered:
+                    prefix = f"{prefix}:{number}" if prefix else str(number)
+                if prefix:
+                    prefix += " | " if paths else ": "
                 print(f"    | {prefix}{single_line(line)}")
         self.reported = self.total
 
@@ -162,17 +174,231 @@ def configured_log(label, key, limit, required=False):
     return None
 
 
+def boolean(name, default):
+    value = option(name, default).lower()
+    if value not in ("true", "false"):
+        raise ValueError(f"{name.lower().replace('_', '-')} must be true or false")
+    return value == "true"
+
+
+class SequenceOrder:
+    def __init__(self, patterns, directives, group_by):
+        self.keys = {}
+        self.group_by = group_by
+        names = {name for pattern in patterns for name in pattern.groupindex}
+        for line in directives.splitlines():
+            fields = line.split()
+            if not fields:
+                continue
+            if len(fields) != 3:
+                raise ValueError("sequence-sort expects: capture numeric|text|codepoint asc|desc")
+            name, kind, direction = fields
+            if name not in names or name in self.keys:
+                raise ValueError(f"sequence-sort capture is unknown or repeated: {name}")
+            if kind not in ("numeric", "text", "codepoint") or direction not in ("asc", "desc"):
+                raise ValueError(f"invalid sequence-sort directive: {line}")
+            self.keys[name] = (kind, direction)
+        if group_by and group_by not in self.keys:
+            raise ValueError("sequence-group-by must name a capture in sequence-sort")
+
+    def values(self, groups, path):
+        values = {}
+        for name, (kind, _) in self.keys.items():
+            value = groups.get(name)
+            if value is not None:
+                if kind == "numeric":
+                    if not re.fullmatch(r"[+-]?\d+", value):
+                        raise ValueError(f"sequence-sort capture {name} is not an integer in {path}")
+                    value = int(value)
+                elif kind == "text":
+                    value = value.casefold()
+            values[name] = value
+        return values
+
+    def compare(self, left, right, names):
+        for name in names:
+            a, b = left[name], right[name]
+            if a == b:
+                continue
+            if a is None or b is None:
+                return 1 if a is None else -1
+            sign = -1 if a < b else 1
+            return sign if self.keys[name][1] == "asc" else -sign
+        return 0
+
+    def compare_entries(self, left, right):
+        return self.compare(left[1], right[1], self.keys) or (
+            (left[2].display_path > right[2].display_path)
+            - (left[2].display_path < right[2].display_path)
+        )
+
+    def foreground(self, entries, newest):
+        if not entries:
+            return []
+        if self.group_by:
+            name = self.group_by
+            grouped = [entry for entry in entries if entry[1][name] is not None]
+            if grouped:
+                last = max(grouped, key=cmp_to_key(
+                    lambda a, b: self.compare(a[1], b[1], (name,))
+                ))[1][name]
+                return [log for _, values, log in grouped if values[name] == last]
+            return [newest]
+        ranked = [entry for entry in entries if any(value is not None for value in entry[1].values())]
+        return [ranked[-1][2] if ranked else newest]
+
+
+def scan_sequence(root, patterns, known, limit, ordering):
+    candidates = []
+    for directory, _, files in os.walk(root):
+        for filename in files:
+            path = Path(directory) / filename
+            relative = path.relative_to(root).as_posix()
+            if relative in known:
+                continue
+            match = next((match for pattern in patterns if (match := pattern.fullmatch(relative))), None)
+            if not match:
+                continue
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            groups = match.groupdict()
+            if ordering.keys:
+                values = ordering.values(groups, relative)
+                candidates.append((values, info.st_mtime_ns, relative, path))
+                continue
+            stage, substage = groups.get("stage"), groups.get("substage")
+            if stage is not None and not stage.isdecimal():
+                raise ValueError("sequence pattern stage must capture a number")
+            if substage is not None and not substage.isdecimal():
+                raise ValueError("sequence pattern substage must capture a number")
+            order = (int(stage), int(substage or 0)) if stage is not None else None
+            candidates.append((order, info.st_mtime_ns, relative, path))
+
+    if ordering.keys:
+        candidates.sort(key=lambda item: (item[1], item[2]))
+    else:
+        candidates.sort(key=lambda item: (item[0] is None, item[0] or (), item[1], item[2]))
+    added = []
+    for order, _, relative, path in candidates:
+        log = Log("sequence", path, None, limit)
+        log.ready = True
+        log.display_path = relative
+        # Unnumbered logs advance in discovery order.
+        rank = (1, order[0]) if not ordering.keys and order is not None else (0, len(known))
+        known[relative] = (rank, order if ordering.keys else order or (), log)
+        added.append(log)
+    return added
+
+
+def monitor_sequence(root, expressions, heartbeat, target, timeout, limit, numbered, paths,
+                     pattern, marker, final_snapshots):
+    patterns = [re.compile(line.strip()) for line in expressions.splitlines() if line.strip()]
+    if not patterns:
+        raise ValueError("sequence-patterns must contain at least one regex")
+    ordering = SequenceOrder(patterns, option("SEQUENCE_SORT"), option("SEQUENCE_GROUP_BY").strip())
+    known = {}
+    active = []
+    announced = set()
+    started = last_report = time.monotonic()
+    last_total = 0
+    print(f"Watching log sequence in {single_line(str(root))} | baseline heartbeat {heartbeat}s")
+
+    while True:
+        stopping = marker is not None and marker.is_file()
+        new = scan_sequence(root, patterns, known, limit, ordering)
+        if ordering.keys:
+            entries = sorted(known.values(), key=cmp_to_key(ordering.compare_entries))
+            foreground = ordering.foreground(entries, known[next(reversed(known))][2] if known else None)
+        else:
+            entries = sorted(known.values(), key=lambda entry: (entry[0], entry[1], entry[2].display_path))
+            foreground = [log for rank, _, log in entries if rank == entries[-1][0]]
+        logs = [log for _, _, log in entries]
+        matched = False
+        for log in logs:
+            matched |= log.poll(pattern, final=stopping)
+        if matched and not stopping:
+            stopping = True
+            for log in logs:
+                log.poll(final=True)
+
+        now = time.monotonic()
+        elapsed = max(now - started, 1e-9)
+        period = max(now - last_report, 1e-9)
+        handoff = [log for log in active if log not in foreground]
+        first_output = [log for log in logs if log.count and log not in announced]
+        total = sum(log.total for log in logs)
+        delta = total - last_total
+        failed = bool(timeout and not logs and elapsed >= timeout and not stopping)
+        early = target and delta >= target
+        if new or first_output or stopping or failed or period >= heartbeat or early:
+            timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            print(f"{timestamp} | watcher elapsed {elapsed:.0f}s | sequence {total} lines (+{delta})"
+                  f" | {60 * delta / period:.2f} lines/min since last heartbeat"
+                  f" | {60 * total / elapsed:.2f} lines/min overall")
+            if not logs:
+                print("  Waiting for a matching sequence log.")
+            shown = set()
+            if handoff and not stopping:
+                print("  Handoff from")
+                for log in handoff:
+                    log.summarize(period, elapsed, numbered, paths, tail=True)
+                    shown.add(log)
+            for log in logs:
+                if stopping:
+                    if final_snapshots == "all" or log.added or log in new or log in foreground:
+                        print("  Final snapshot")
+                        log.summarize(period, elapsed, numbered, paths, tail=True)
+                elif log in foreground or log in new or log in first_output or log.added:
+                    if log in shown:
+                        continue
+                    if log in new:
+                        print("  Discovered")
+                    if log in foreground:
+                        print("  Now following" if log not in active else "  Following")
+                    log.summarize(period, elapsed, numbered, paths, cap=None if log in foreground else 3)
+            announced.update(log for log in logs if log.count)
+            active = foreground
+            last_total = total
+            last_report = now
+            if failed:
+                print(f"No sequence log found within {timeout}s.")
+                return 1
+            if stopping:
+                reason = "a sequence log matched stop-pattern" if matched else "stop-file appeared"
+                print(f"Watcher stopped because {reason}.")
+                return 0
+        time.sleep(POLL_SECONDS)
+
+
 def monitor(pool):
     heartbeat = integer("TRIGGER_SECONDS", 120, minimum=1)
     target = integer("TRIGGER_LINES", 120)
     timeout = integer("FINDER_TIMEOUT_SECONDS", 0)
     limit = integer("SNAPSHOT_LINES", 10)
     diagnostic_limit = integer("DIAGNOSTIC_SNAPSHOT_LINES", limit)
-    numbered = option("SHOW_LINE_NUMBERS", "true").lower()
-    if numbered not in ("true", "false"):
-        raise ValueError("show-line-numbers must be true or false")
+    numbered = boolean("SHOW_LINE_NUMBERS", "true")
+    paths = boolean("SHOW_LOG_PATHS", "false")
     pattern = re.compile(option("STOP_PATTERN")) if option("STOP_PATTERN") else None
     marker = Path(option("STOP_FILE")) if option("STOP_FILE") else None
+    root, expressions = option("SEQUENCE_ROOT"), option("SEQUENCE_PATTERNS")
+    final_snapshots = option("FINAL_SNAPSHOTS", "changed")
+    if final_snapshots not in ("changed", "all"):
+        raise ValueError("final-snapshots must be changed or all")
+    if root or expressions:
+        if not root or not expressions:
+            raise ValueError("sequence mode requires sequence-root and sequence-patterns")
+        if any(option(key + suffix) for key in ("LOG", "WARNING_LOG", "ERROR_LOG")
+               for suffix in ("", "_FINDER")):
+            raise ValueError("use a separate action step for file mode and sequence mode")
+        return monitor_sequence(Path(root), expressions, heartbeat, target, timeout, limit,
+                                numbered, paths, pattern, marker, final_snapshots)
+
+    if option("SEQUENCE_SORT") or option("SEQUENCE_GROUP_BY"):
+        raise ValueError("sequence-sort and sequence-group-by require sequence mode")
 
     primary = configured_log("primary", "LOG", limit, required=True)
     diagnostics = (
@@ -187,13 +413,14 @@ def monitor(pool):
 
     while True:
         now = time.monotonic()
+        stopping = marker is not None and marker.is_file()
         before = primary.total
         matched = False
         for log in logs:
             log.resolve(pool, now)
             if timeout and not log.ready and not log.unavailable and now - started >= timeout:
                 log.unavailable = f"file not found within {timeout}s"
-            matched |= log.poll(pattern if log is primary else None)
+            matched |= log.poll(pattern if log is primary else None, final=stopping)
         now = time.monotonic()
         if primary.total != before:
             last_output = now
@@ -201,19 +428,23 @@ def monitor(pool):
         stop_reason = None
         if matched:
             stop_reason = "primary log matched stop-pattern"
-        elif marker is not None and marker.is_file():
+        elif stopping:
             stop_reason = "stop-file appeared"
+
+        if matched and not stopping:
+            for log in logs:
+                log.poll(final=True)
 
         period = now - last_report
         early = target and primary.added >= target and period >= POLL_SECONDS
-        failed = primary.unavailable is not None
+        failed = primary.unavailable is not None and not stop_reason
         if stop_reason or failed or period >= heartbeat or early:
             elapsed = max(now - started, 1e-9)
             timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
             quiet = f" | last primary output observed {now - last_output:.0f}s ago" if last_output is not None else ""
             print(f"{timestamp} | watcher elapsed {elapsed:.0f}s{quiet}")
             for log in logs:
-                log.summarize(max(period, 1e-9), elapsed, numbered == "true")
+                log.summarize(max(period, 1e-9), elapsed, numbered, paths, tail=bool(stop_reason))
             last_report = now
             if failed:
                 print("Watcher stopped because the primary log is unavailable.")
