@@ -150,7 +150,77 @@ class Log:
 
 
 def option(name, default=""):
-    return os.environ.get("LW_" + name, default)
+    return os.environ.get("LW_" + name) or default
+
+
+def load_config():
+    source = option("CONFIG_FILE")
+    if not source:
+        return
+    try:
+        import yaml
+    except ImportError as error:
+        raise ValueError("reading config-file requires PyYAML") from error
+
+    if source.startswith("@alm/"):
+        root = Path(__file__).resolve().parent
+        path = (root / source.removeprefix("@alm/")).resolve()
+        if not path.is_relative_to(root):
+            raise ValueError("@alm/ config-file must stay inside the action directory")
+    else:
+        path = Path(source)
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as error:
+        raise ValueError(f"invalid YAML in config-file {source}: {error}") from error
+    if not isinstance(data, dict):
+        raise ValueError("config-file must contain a mapping of ALM inputs")
+
+    allowed = {
+        "log",
+        "log-finder",
+        "warning-log",
+        "warning-log-finder",
+        "error-log",
+        "error-log-finder",
+        "trigger-seconds",
+        "trigger-lines",
+        "snapshot-lines",
+        "diagnostic-snapshot-lines",
+        "show-line-numbers",
+        "finder-timeout-seconds",
+        "stop-pattern",
+        "stop-file",
+        "sequence-root",
+        "sequence-patterns",
+        "show-log-paths",
+        "final-snapshots",
+        "sequence-sort",
+        "sequence-group-by",
+    }
+    lists = {"sequence-patterns", "sequence-sort"}
+    overrides = {key for key in allowed if option(key.upper().replace("-", "_"))}
+    for key, value in data.items():
+        if key not in allowed:
+            raise ValueError(f"unknown config-file input: {key}")
+        if value is None:
+            continue
+        if isinstance(value, list) and key in lists and all(isinstance(item, str) for item in value):
+            value = "\n".join(value)
+        elif isinstance(value, bool):
+            value = str(value).lower()
+        elif isinstance(value, (str, int)):
+            value = str(value)
+        else:
+            raise ValueError(f"invalid value type for config-file input: {key}")
+
+        name = key.upper().replace("-", "_")
+        if key in ("log", "warning-log", "error-log") and key + "-finder" in overrides:
+            continue
+        if key in ("log-finder", "warning-log-finder", "error-log-finder") and key.removesuffix("-finder") in overrides:
+            continue
+        if not option(name):
+            os.environ["LW_" + name] = value
 
 
 def integer(name, default, minimum=0):
@@ -460,6 +530,7 @@ def main():
     try:
         if workspace:
             os.chdir(workspace)
+        load_config()
         with ThreadPoolExecutor(max_workers=3) as pool:
             return monitor(pool)
     except (OSError, ValueError, re.error) as error:

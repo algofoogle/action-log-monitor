@@ -1,6 +1,10 @@
 name: Action Log Monitor
 description: Summarise live log files in a GitHub Actions background workflow step
 inputs:
+  config-file:
+    description: 'YAML config path in the workspace, or @alm/ followed by a bundled path.'
+    required: false
+    default: ''
   log:
     description: 'Primary log path. Supply this or log-finder.'
     required: false
@@ -28,15 +32,15 @@ inputs:
   trigger-seconds:
     description: 'Maximum normal interval between heartbeats.'
     required: false
-    default: '120'
+    default: ''
   trigger-lines:
     description: 'New primary lines that trigger an early heartbeat. Zero disables.'
     required: false
-    default: '120'
+    default: ''
   snapshot-lines:
     description: 'Maximum primary excerpt lines per heartbeat.'
     required: false
-    default: '10'
+    default: ''
   diagnostic-snapshot-lines:
     description: 'Maximum excerpt lines per diagnostic log. Defaults to snapshot-lines.'
     required: false
@@ -44,11 +48,11 @@ inputs:
   show-line-numbers:
     description: 'Prefix excerpts with source line numbers.'
     required: false
-    default: 'true'
+    default: ''
   finder-timeout-seconds:
     description: 'Overall wait for each log. Zero waits indefinitely.'
     required: false
-    default: '0'
+    default: ''
   stop-pattern:
     description: 'Python regex matched against newly read primary or sequence lines.'
     required: false
@@ -68,11 +72,11 @@ inputs:
   show-log-paths:
     description: 'Prefix excerpts with their source paths.'
     required: false
-    default: 'false'
+    default: ''
   final-snapshots:
     description: 'Show changed sequence logs or all sequence logs on explicit stop.'
     required: false
-    default: 'changed'
+    default: ''
   sequence-sort:
     description: 'Newline-separated named capture, sort type and direction.'
     required: false
@@ -87,6 +91,7 @@ runs:
     - name: Watch log files
       shell: bash
       env:
+        LW_CONFIG_FILE: ${{ inputs.config-file }}
         LW_LOG: ${{ inputs.log }}
         LW_LOG_FINDER: ${{ inputs.log-finder }}
         LW_WARNING_LOG: ${{ inputs.warning-log }}
@@ -107,4 +112,12 @@ runs:
         LW_FINAL_SNAPSHOTS: ${{ inputs.final-snapshots }}
         LW_SEQUENCE_SORT: ${{ inputs.sequence-sort }}
         LW_SEQUENCE_GROUP_BY: ${{ inputs.sequence-group-by }}
-      run: exec python3 -u "$GITHUB_ACTION_PATH/watch.py"
+      run: |
+        python=python3
+        if [[ -n "$LW_CONFIG_FILE" ]] && ! python3 -c 'import yaml' 2>/dev/null; then
+          venv=$(mktemp -d "${RUNNER_TEMP:-/tmp}/alm-yaml.XXXXXXXX")
+          python3 -m venv "$venv"
+          python="$venv/bin/python"
+          "$python" -m pip install --disable-pip-version-check 'PyYAML==6.0.3'
+        fi
+        exec "$python" -u "$GITHUB_ACTION_PATH/watch.py"

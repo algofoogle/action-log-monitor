@@ -1,0 +1,11 @@
+sequence-root: runs/wokwi
+sequence-patterns:
+  - '^(?P<stage>\d+)-(?P<tool>[^/]+)/(?P=tool)\.log$'  # Main tool logs
+  - '^(?P<stage>\d+)-[^/]+/(?P<substage>\d+)-(?P<tool>[^/]+)/(?P=tool)\.log$'  # Composite substeps
+  - '^(?P<stage>\d+)-openroad-rcx/(?P<corner>[^/]+)/rcx\.log$'  # Extraction corners
+sequence-sort:
+  - stage numeric asc
+  - substage numeric asc
+  - corner text asc
+sequence-group-by: stage
+show-log-paths: true

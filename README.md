@@ -211,3 +211,149 @@ discovery order.
 
 Omit both options to keep the built-in numeric `stage` and `substage`
 ordering used in the basic LibreLane example.
+
+## Config files and bundled templates
+
+Use `config-file` to load a flat YAML mapping of action inputs. The following
+examples are alternatives. Add the chosen steps to the same job as your build.
+Start the monitor before the build, and use the monitor's `id` in a `cancel:`
+step afterwards, or use the stop marker and `wait:` pattern above. Replace
+`OWNER/action-log-monitor@v1` with your published ALM ref.
+
+### Config committed to your project
+
+A relative path is resolved from the caller's `GITHUB_WORKSPACE`. Run checkout
+first so the file is available when the monitor starts.
+
+```yaml
+- uses: actions/checkout@v6
+
+- name: LibreLane progress
+  id: progress
+  uses: OWNER/action-log-monitor@v1
+  background: true
+  continue-on-error: true
+  with:
+    config-file: .github/alm/librelane.yml
+    trigger-seconds: '60'
+```
+
+For example, commit this as `.github/alm/librelane.yml`:
+
+```yaml
+log: runs/wokwi/flow.log
+warning-log: runs/wokwi/warning.log
+diagnostic-snapshot-lines: 0
+```
+
+If you check out your project using `path: design`, reference
+`design/.github/alm/librelane.yml` and include `design/` in relative log paths
+as needed. An absolute `config-file` path also works if the file is readable
+on the same runner.
+
+### Template bundled with ALM
+
+Prefix the config path with `@alm/` to load it from the same checkout and ref
+as ALM itself. Quote the value in YAML. This requires no extra checkout of
+the ALM repository. Keep your normal project checkout before this step.
+
+```yaml
+- name: LibreLane tool progress
+  id: tools
+  uses: OWNER/action-log-monitor@v1
+  background: true
+  continue-on-error: true
+  with:
+    config-file: '@alm/templates/tiny-tapeout-tools.yml'
+    trigger-seconds: '60'
+```
+
+Use `@alm/templates/tiny-tapeout-overview.yml` for `flow.log` or
+`@alm/templates/tiny-tapeout-tools.yml` for detailed tool logs, including
+RC extraction corners. The tools template excludes nested STA corner logs.
+For other LibreLane projects with the same log layout, override
+`sequence-root` or `log` with the path for your workflow.
+
+### Template from another repository or action
+
+Check out the repository that publishes the template into a known workspace
+subdirectory before starting ALM. This works for a repository that also
+publishes an action. Replace the example repository, ref and template path
+with the publisher's values.
+
+```yaml
+- uses: actions/checkout@v6
+
+- name: Check out shared monitoring templates
+  uses: actions/checkout@v6
+  with:
+    repository: other-org/build-action
+    ref: v1
+    path: .github/vendor/build-action
+    persist-credentials: false
+
+- name: Build progress
+  id: progress
+  uses: OWNER/action-log-monitor@v1
+  background: true
+  continue-on-error: true
+  with:
+    config-file: .github/vendor/build-action/templates/librelane.yml
+    sequence-root: runs/wokwi
+```
+
+The second checkout leaves your project at the workspace root. For a private
+template repository, give that checkout a read-capable token for the
+repository, for example `token: ${{ secrets.TEMPLATE_REPO_TOKEN }}`. If you
+also run the other action and need matching templates, use the same ref for
+its `uses:` and the template checkout. GitHub's implicit checkout for another
+`uses:` step does not expose a public path to its files.
+
+If a preceding action explicitly publishes a config path as an output, you
+can use that path directly:
+
+```yaml
+- name: Prepare monitor config
+  id: prepare_monitor
+  uses: other-org/build-action/export-monitor-config@v1
+
+- name: Build progress
+  id: progress
+  uses: OWNER/action-log-monitor@v1
+  background: true
+  continue-on-error: true
+  with:
+    config-file: ${{ steps.prepare_monitor.outputs.config_path }}
+```
+
+This last example assumes the publisher provides that action and output. The
+export step must finish before ALM starts, and the output must point to a
+readable file on the same runner. ALM resolves relative output paths from
+the workspace.
+
+### Config format and overrides
+
+In a config file, `sequence-patterns` and `sequence-sort` can be YAML
+sequences with native comments or multiline strings. Other settings use
+scalar values. Single-quote regexes in sequences to preserve backslashes.
+
+```yaml
+sequence-root: runs/wokwi
+sequence-patterns:
+  - '^(?P<stage>\d+)-(?P<tool>[^/]+)/(?P=tool)\.log$'  # Main tool logs
+sequence-sort:
+  - stage numeric asc  # Stage 2 before stage 10
+sequence-group-by: stage
+show-log-paths: true
+```
+
+Non-empty `with:` inputs override config-file values, which override the
+built-in defaults. An explicit file path in `with:` also replaces that log's
+finder from the template, and vice versa. An empty workflow input counts as
+omitted. A list override replaces the whole list. Paths inside the config
+remain relative to the caller's workspace. GitHub expressions belong in
+workflow inputs because config files are parsed as plain YAML. Use config
+files from sources you trust, especially if they supply Bash finders.
+
+ALM only needs PyYAML when reading a config file. If the runner's Python
+does not have it, the action installs it in a temporary virtual environment.
