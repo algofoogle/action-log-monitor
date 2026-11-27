@@ -34,7 +34,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 130
     env:
-      MONITOR_DONE: ${{ runner.temp }}/alm-${{ github.run_id }}-${{ github.run_attempt }}.done
+      MONITOR_DONE: .alm-${{ github.run_id }}-${{ github.run_attempt }}.done
       DEMO_TIME_SCALE: ${{ inputs.quick && '0.025' || '1' }}
       DEMO_RUN_DIR: runs/demo-${{ github.run_id }}-${{ github.run_attempt }}
 

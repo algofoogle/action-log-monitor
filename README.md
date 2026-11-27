@@ -1,20 +1,19 @@
 # Action Log Monitor
 
 Summarise a growing log in a separate, live GitHub Actions step. The producer
-and watcher run in the same job and need access to the same files. The action
+and monitor run in the same job and need access to the same files. The action
 uses Bash and Python 3 on Linux runners, including GitHub-hosted Ubuntu.
 
 ## Quick start
 
-Insert the watcher immediately before your long-running **step**. Keep your
+Insert the monitor immediately before your long-running **step**. Keep your
 existing build command or action in that step. Put the cancellation step after
-it and point `cancel` at the watcher's `id`. Replace `OWNER/action-log-monitor@v1`
-with the action repository and published ref you use.
+it and point `cancel` at the monitor's `id`.
 
 ```yaml
 - name: Live build progress
   id: build_progress
-  uses: OWNER/action-log-monitor@v1
+  uses: algofoogle/action-log-monitor@v0p2 # or whichever version tag is newest
   background: true
   continue-on-error: true
   with:
@@ -28,36 +27,47 @@ with the action repository and published ref you use.
 ```
 
 Open **Live build progress** in the job log for summaries. The build step
-still has its own output. With `continue-on-error: true`, watcher errors
+still has its own output. With `continue-on-error: true`, monitor errors
 do not fail the build.
 
 ## Inputs
 
+Choose one mode per invocation after applying any config-file values.
+**File mode** requires exactly one of `log` and `log-finder`.
+**Sequence mode** requires both `sequence-root` and `sequence-patterns`.
+Use separate invocations to run both modes in the same job.
+
 | Input | Default | Behaviour |
 | --- | --- | --- |
-| `log` or `log-finder` | Required | Specify exactly one primary log source. |
-| `warning-log` or `warning-log-finder` | Omitted | Optionally track a separate warning file. |
-| `error-log` or `error-log-finder` | Omitted | Optionally track a separate error file. |
+| `config-file` | Omitted | YAML config path, or an `@alm/` path for a bundled template. Non-empty workflow inputs override config values. |
+| `log` or `log-finder` | Omitted | Primary log path or Bash path finder. Supply one in file mode. |
+| `warning-log` or `warning-log-finder` | Omitted | Optional warning log path or Bash path finder in file mode. |
+| `error-log` or `error-log-finder` | Omitted | Optional error log path or Bash path finder in file mode. |
+| `sequence-root` | Omitted | Root directory to scan in sequence mode. |
+| `sequence-patterns` | Omitted | Python regexes matched against complete paths relative to the sequence root. Use one per line, or an array in a config file. |
+| `sequence-sort` | Built-in stage/substage ordering | Optional named capture sort directives. Use one per line, or an array in a config file. |
+| `sequence-group-by` | Omitted | Optional capture from `sequence-sort` that groups foreground logs. With built-in ordering, numbered stages supply the groups. |
 | `trigger-seconds` | `120` | Normal heartbeat interval in seconds. Minimum 1. |
-| `trigger-lines` | `120` | Report early after this many new primary lines. Use `0` for fixed cadence. |
-| `snapshot-lines` | `10` | Maximum primary excerpt lines. Use `0` for counts and rates only. |
-| `diagnostic-snapshot-lines` | Same as `snapshot-lines` | Per-file excerpt limit for warnings and errors. Use `0` to keep their counts and rates only. |
+| `trigger-lines` | `120` | Report early after this many new lines in the primary log or across the sequence. Use `0` to disable the line-count trigger. |
+| `snapshot-lines` | `10` | Maximum excerpt lines per primary or sequence log. Some sequence discovery excerpts are capped at three lines. Use `0` for counts and rates only. |
+| `diagnostic-snapshot-lines` | Same as `snapshot-lines` | Per-file excerpt limit for warning and error logs. Use `0` for counts and rates only. |
 | `show-line-numbers` | `true` | Prefix each excerpt with its source line number. |
-| `finder-timeout-seconds` | `0` | Wait this many seconds for each configured file, measured from watcher start. Zero waits indefinitely. Each finder invocation has its own five-second limit. |
-| `stop-pattern` | Omitted | Python regex tested against each newly read primary line, including lines omitted from excerpts. |
-| `stop-file` | Omitted | Marker file whose presence signals the watcher to stop. |
+| `show-log-paths` | `false` | Prefix each excerpt with its source path, before the line number when enabled. Sequence paths are relative to the sequence root. |
+| `finder-timeout-seconds` | `0` | Time from monitor start to find each configured file in file mode or the first matching file in sequence mode. Zero waits indefinitely. Individual Bash finder attempts have a separate five-second limit. |
+| `stop-pattern` | Omitted | Stop on a regex match in newly read primary or sequence lines, including lines omitted from excerpts. |
+| `stop-file` | Omitted | Stop and take a final snapshot when this marker file appears. |
+| `final-snapshots` | `changed` | In sequence mode, report new or changed files and the foreground group on explicit stop. Use `all` to include every matched file. |
 
-The watcher checks files once a second. It prints new lines plus one prior line
-for continuity, capped separately for each file. A quiet log repeats its last
-line. Counts reflect complete newline-terminated records, and per-minute rates
-use actual elapsed time since the previous heartbeat and since watcher startup.
-Only the primary log controls adaptive cadence, which is capped at one
-regular heartbeat per second. A final stop snapshot can appear sooner.
+The monitor checks files once a second. Regular excerpts show new lines plus
+one prior line for continuity, up to the configured limit. A quiet log
+repeats its last line. Per-minute rates use actual elapsed time. Discovery
+and handoff can also produce updates in sequence mode. On explicit stop,
+the final read includes an unterminated last line.
 
 ## Discover a log path
 
 Literal paths are relative to the caller's workspace unless absolute. The
-watcher waits for missing paths. For a dynamically named run directory, use a
+monitor waits for missing paths. For a dynamically named run directory, use a
 Bash finder instead. This Tiny Tapeout example assumes a clean workspace with
 one matching run.
 
@@ -72,12 +82,12 @@ with:
 Commands run from the workspace. Use trusted workflow code for discovery and
 print a single path on stdout. Exit `0` with empty stdout to retry or exit
 nonzero to give up on that file. Use stderr for the failure reason. If a path
-is returned before the file appears, the watcher checks it between attempts.
+is returned before the file appears, the monitor checks it between attempts.
 Finder attempts are spaced by at least five seconds, and individual
 commands that take longer than five seconds are terminated and retried.
-The watcher keeps tailing any resolved paths while commands run.
+The monitor keeps tailing any resolved paths while commands run.
 
-An unavailable primary log ends the watcher with an error. An unavailable
+An unavailable primary log ends the monitor with an error. An unavailable
 warning or error log is shown as such in the summary while monitoring continues.
 
 ## Stop automatically
@@ -88,16 +98,12 @@ the last log write. Use a run-specific marker path to avoid matching a file
 left by an earlier run. Keep `cancel:` as a fallback when the build ends
 without either signal. Normal cancellation can occur between heartbeats.
 
-## Demo and publishing
+## Demo
 
 Push this directory, including `.github/`, to a GitHub repository. Run
 **Actions → LibreLane progress demo → Run workflow**. **Quick** runs for
 three minutes. The standard demo runs for two hours. Both upload the mock
 logs after the build. The demo uses the checked-out action via `uses: ./`.
-
-To let other repositories call the action, make the action repository
-accessible to those workflows and publish a ref such as `v1`. Use that ref
-in place of the placeholder in the quick start.
 
 ## Follow a sequence of tool logs
 
@@ -110,7 +116,7 @@ tool output in another by giving them different patterns.
 ```yaml
 - name: LibreLane overview
   id: overview
-  uses: OWNER/action-log-monitor@v1
+  uses: algofoogle/action-log-monitor@v0p2 # or whichever version tag is newest
   background: true
   continue-on-error: true
   with:
@@ -121,7 +127,7 @@ tool output in another by giving them different patterns.
 
 - name: LibreLane tool progress
   id: tools
-  uses: OWNER/action-log-monitor@v1
+  uses: algofoogle/action-log-monitor@v0p2 # or whichever version tag is newest
   background: true
   continue-on-error: true
   with:
@@ -164,6 +170,11 @@ files. `finder-timeout-seconds` limits the wait for the first matching file.
 
 Set `show-log-paths: 'true'` in either mode to put the path before the source
 line number on each excerpt. Sequence paths are relative to the root.
+
+The example uses `runner.temp` in step-level inputs and environment.
+For a shared marker set in job-level `env:`, use a workspace-relative
+path such as `.alm-${{ github.run_id }}-${{ github.run_attempt }}.done`.
+GitHub makes the `runner` context available to steps after runner assignment.
 
 When the producer has exited and flushed its logs, a shared `stop-file`
 lets each monitor scan and read once more, including a final line without a
@@ -217,8 +228,7 @@ ordering used in the basic LibreLane example.
 Use `config-file` to load a flat YAML mapping of action inputs. The following
 examples are alternatives. Add the chosen steps to the same job as your build.
 Start the monitor before the build, and use the monitor's `id` in a `cancel:`
-step afterwards, or use the stop marker and `wait:` pattern above. Replace
-`OWNER/action-log-monitor@v1` with your published ALM ref.
+step afterwards, or use the stop marker and `wait:` pattern above. Use the latest published ALM tag in the `uses:` lines.
 
 ### Config committed to your project
 
@@ -230,7 +240,7 @@ first so the file is available when the monitor starts.
 
 - name: LibreLane progress
   id: progress
-  uses: OWNER/action-log-monitor@v1
+  uses: algofoogle/action-log-monitor@v0p2 # or whichever version tag is newest
   background: true
   continue-on-error: true
   with:
@@ -260,7 +270,7 @@ the ALM repository. Keep your normal project checkout before this step.
 ```yaml
 - name: LibreLane tool progress
   id: tools
-  uses: OWNER/action-log-monitor@v1
+  uses: algofoogle/action-log-monitor@v0p2 # or whichever version tag is newest
   background: true
   continue-on-error: true
   with:
@@ -294,7 +304,7 @@ with the publisher's values.
 
 - name: Build progress
   id: progress
-  uses: OWNER/action-log-monitor@v1
+  uses: algofoogle/action-log-monitor@v0p2 # or whichever version tag is newest
   background: true
   continue-on-error: true
   with:
@@ -319,7 +329,7 @@ can use that path directly:
 
 - name: Build progress
   id: progress
-  uses: OWNER/action-log-monitor@v1
+  uses: algofoogle/action-log-monitor@v0p2 # or whichever version tag is newest
   background: true
   continue-on-error: true
   with:
@@ -357,3 +367,65 @@ files from sources you trust, especially if they supply Bash finders.
 
 ALM only needs PyYAML when reading a config file. If the runner's Python
 does not have it, the action installs it in a temporary virtual environment.
+
+## Full Tiny Tapeout workflow with both templates
+
+This complete `.github/workflows/gds.yaml` example runs the Build GDS job
+for a SKY130 Tiny Tapeout project. Keep your project's shuttle tag and
+any existing Build GDS inputs. If your repository has downstream jobs such
+as precheck, gate-level tests or a viewer, keep them alongside the `gds` job.
+
+```yaml
+name: gds
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  gds:
+    runs-on: ubuntu-24.04
+    env:
+      ALM_DONE: .alm-${{ github.run_id }}-${{ github.run_attempt }}.done
+
+    steps:
+      - name: Check out design
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: LibreLane overview
+        id: librelane_overview
+        uses: algofoogle/action-log-monitor@v0p2 # or whichever version tag is newest
+        background: true
+        continue-on-error: true
+        with:
+          config-file: '@alm/templates/tiny-tapeout-overview.yml'
+          stop-file: ${{ env.ALM_DONE }}
+
+      - name: LibreLane tool progress
+        id: librelane_tools
+        uses: algofoogle/action-log-monitor@v0p2 # or whichever version tag is newest
+        background: true
+        continue-on-error: true
+        with:
+          config-file: '@alm/templates/tiny-tapeout-tools.yml'
+          stop-file: ${{ env.ALM_DONE }}
+
+      - name: Build GDS
+        uses: TinyTapeout/tt-gds-action@ttsky26d
+        with:
+          pdk: sky130A
+
+      - name: Signal end of hardening
+        if: ${{ !cancelled() }}
+        run: touch -- "$ALM_DONE"
+
+      - name: Wait for final log snapshots
+        wait: [librelane_overview, librelane_tools]
+```
+
+The overview follows `runs/wokwi/flow.log`. The tool monitor follows the
+sequenced tool logs, including RC extraction and antenna-repair substeps.
+Open either monitor row in the job log. Both stop after the completion marker,
+including on an ordinary Build GDS failure.
