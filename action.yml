@@ -97,6 +97,18 @@ inputs:
     description: 'Newline-separated paths to additional logs to read at shutdown.'
     required: false
     default: ''
+  sequence-summary-style:
+    description: 'Sequence output style, detailed or compact. Defaults to detailed.'
+    required: false
+    default: ''
+  sequence-heartbeat-seconds:
+    description: 'Timed compact updates while the foreground group lingers. Defaults to 300. Zero disables.'
+    required: false
+    default: ''
+  summary-timezone:
+    description: 'IANA timezone for compact timestamps. Defaults to UTC.'
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
@@ -127,6 +139,9 @@ runs:
         LW_SEQUENCE_GROUP_BY: ${{ inputs.sequence-group-by }}
         LW_FINAL_SNAPSHOT_LINES: ${{ inputs.final-snapshot-lines }}
         LW_FINAL_EXTRA_LOGS: ${{ inputs.final-extra-logs }}
+        LW_SEQUENCE_SUMMARY_STYLE: ${{ inputs.sequence-summary-style }}
+        LW_SEQUENCE_HEARTBEAT_SECONDS: ${{ inputs.sequence-heartbeat-seconds }}
+        LW_SUMMARY_TIMEZONE: ${{ inputs.summary-timezone }}
       run: |
         python=python3
         if [[ -n "$LW_CONFIG_FILE" ]] && ! python3 -c 'import yaml' 2>/dev/null; then

@@ -11,6 +11,7 @@ import signal
 import stat
 import subprocess
 import time
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 POLL_SECONDS = 1
@@ -155,6 +156,10 @@ class Log:
             counts += (f" (+{self.added}) | {recent:.2f} lines/min since last heartbeat"
                        f" | {overall:.2f} lines/min overall")
         print(f"  {heading} | {counts}")
+        self.excerpt(numbered, paths, tail=tail, cap=cap)
+        self.reported = self.total
+
+    def excerpt(self, numbered, paths, tail=False, cap=None):
         size = len(self.lines) if tail else min(len(self.lines), self.added + self.overlap)
         size = min(size, self.limit if cap is None else cap)
         if size:
@@ -165,7 +170,6 @@ class Log:
                 if prefix:
                     prefix += " | " if paths else ": "
                 print(f"    | {prefix}{single_line(line)}")
-        self.reported = self.total
 
 
 def option(name, default=""):
@@ -212,6 +216,9 @@ def load_config():
         "stop-pattern",
         "stop-file",
         "sequence-root",
+        "sequence-summary-style",
+        "sequence-heartbeat-seconds",
+        "summary-timezone",
         "sequence-patterns",
         "show-log-paths",
         "final-snapshots",
@@ -407,8 +414,91 @@ def summarize_extra_logs(extras, shown, limit, numbered, paths):
         log.summarize(1, 1, numbered, paths, tail=True, event="Final snapshot for", rates=False)
 
 
+def clock(seconds):
+    hours, remainder = divmod(round(seconds), 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+class CompactSequence:
+    def __init__(self, heartbeat, target, zone, numbered, paths):
+        self.heartbeat = heartbeat
+        self.target = target
+        self.zone = zone
+        self.numbered = numbered
+        self.paths = paths
+        self.active = {}
+        self.next_heartbeat = None
+        self.last_row = None
+        self.line_baseline = {}
+        self.reported = {}
+        self.foreground_reported = {}
+
+        offset = datetime.now(zone).strftime("%z")
+        print(f"Timezone: {zone.key} (UTC{offset[:3]}:{offset[3:5]})")
+        print(f"{'Timestamp':19}, {'Monitored time':>17}, {'fg time':>8}, {'Lines':>6}")
+
+    def report(self, logs, new, foreground, now, elapsed, stopping):
+        active = self.active
+        switching = bool(foreground) and not any(log in active for log in foreground)
+        handoff = [log for log in active if log not in foreground]
+        if switching:
+            self.next_heartbeat = now + self.heartbeat if self.heartbeat else None
+        active_now = {log: active.get(log, now) for log in foreground}
+        timed = self.next_heartbeat is not None and now >= self.next_heartbeat
+        growth = sum(log.total - self.line_baseline.get(log, log.total) for log in foreground)
+        burst = self.target and growth >= self.target and (
+            self.last_row is None or now - self.last_row >= POLL_SECONDS
+        )
+        rows = [log for log in logs if log in new]
+        if foreground and not stopping and (switching or timed or burst):
+            if not any(log in active_now for log in rows):
+                rows.append(foreground[0])
+        if timed:
+            intervals = int((now - self.next_heartbeat) // self.heartbeat) + 1
+            self.next_heartbeat += intervals * self.heartbeat
+
+        previous = ""
+        if switching and handoff:
+            counts = [(log.count, round(now - active[log])) for log in handoff]
+            if any(pair != self.foreground_reported.get(log) for log, pair in zip(handoff, counts)):
+                previous = f", previous: {sum(count for count, _ in counts)} lines in {clock(max(span for _, span in counts))}"
+        existing = [
+            log.total - self.reported[log] for log in logs
+            if log in self.reported and log not in rows and log.total > self.reported[log]
+            and not (previous and log in handoff)
+        ]
+        extra = f", ({len(existing)} existing logs +{sum(existing)} lines)" if existing else ""
+        timestamp = datetime.now(self.zone).strftime("%Y-%m-%d %H:%M:%S") if rows else ""
+        first_foreground = next((log for log in rows if log in active_now), None)
+        last_active_index = max((index for index, log in enumerate(logs) if log in active), default=-1)
+        late = set(logs[:last_active_index]) if last_active_index >= 0 else set()
+        for index, log in enumerate(rows):
+            foreground_seconds = now - active_now.get(log, now)
+            suffix = previous if log is first_foreground else ""
+            if log in late and log not in active_now:
+                suffix += ", late discovery"
+            if index == len(rows) - 1:
+                suffix += extra
+            print(f"{timestamp}, {round(elapsed):5d}s ({clock(elapsed)}), "
+                  f"{clock(foreground_seconds)}, {log.count:6d}, {single_line(log.display_path)}{suffix}")
+            log.excerpt(self.numbered, self.paths)
+            log.reported = log.total
+            if log in active_now:
+                self.foreground_reported[log] = (log.count, round(foreground_seconds))
+
+        if rows:
+            self.reported = {log: log.total for log in logs}
+        if first_foreground is not None or switching:
+            self.last_row = now
+            self.line_baseline = {log: log.total for log in foreground}
+        else:
+            self.line_baseline = {log: self.line_baseline.get(log, log.total) for log in foreground}
+        self.active = active_now
+
+
 def monitor_sequence(root, expressions, heartbeat, target, timeout, limit, overlap, numbered, paths,
-                     pattern, marker, final_snapshots, final_limit, extras):
+                     pattern, marker, final_snapshots, final_limit, extras, compact):
     patterns = [re.compile(line.strip()) for line in expressions.splitlines() if line.strip()]
     if not patterns:
         raise ValueError("sequence-patterns must contain at least one regex")
@@ -418,7 +508,8 @@ def monitor_sequence(root, expressions, heartbeat, target, timeout, limit, overl
     announced = set()
     started = last_report = time.monotonic()
     last_total = 0
-    print(f"Watching log sequence in {single_line(str(root))} | baseline heartbeat {heartbeat}s")
+    if compact is None:
+        print(f"Watching log sequence in {single_line(str(root))} | baseline heartbeat {heartbeat}s")
 
     while True:
         stopping = marker is not None and marker.is_file()
@@ -441,19 +532,24 @@ def monitor_sequence(root, expressions, heartbeat, target, timeout, limit, overl
         now = time.monotonic()
         elapsed = max(now - started, 1e-9)
         period = max(now - last_report, 1e-9)
+        if compact is not None:
+            active = compact.active
         handoff = [log for log in active if log not in foreground]
         first_output = [log for log in logs if log.count and log not in announced]
         total = sum(log.total for log in logs)
         delta = total - last_total
         failed = bool(timeout and not logs and elapsed >= timeout and not stopping)
         early = target and delta >= target
-        if new or first_output or stopping or failed or period >= heartbeat or early:
-            timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
-            print(f"{timestamp} | monitor elapsed {duration(elapsed)} | sequence {total} lines (+{delta})"
-                  f" | {60 * delta / period:.2f} lines/min since last heartbeat"
-                  f" | {60 * total / elapsed:.2f} lines/min overall")
-            if not logs:
-                print("  Waiting for a matching sequence log.")
+        if compact is not None:
+            compact.report(logs, new, foreground, now, elapsed, stopping)
+        if stopping or failed or (compact is None and (new or first_output or period >= heartbeat or early)):
+            if compact is None:
+                timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                print(f"{timestamp} | monitor elapsed {duration(elapsed)} | sequence {total} lines (+{delta})"
+                      f" | {60 * delta / period:.2f} lines/min since last heartbeat"
+                      f" | {60 * total / elapsed:.2f} lines/min overall")
+                if not logs:
+                    print("  Waiting for a matching sequence log.")
             shown = set()
             if handoff and not stopping:
                 for log in handoff:
@@ -495,7 +591,10 @@ def monitor_sequence(root, expressions, heartbeat, target, timeout, limit, overl
 
 def monitor(pool):
     heartbeat = integer("TRIGGER_SECONDS", 120, minimum=1)
-    target = integer("TRIGGER_LINES", 120)
+    style = option("SEQUENCE_SUMMARY_STYLE", "detailed")
+    if style not in ("detailed", "compact"):
+        raise ValueError("sequence-summary-style must be detailed or compact")
+    target = integer("TRIGGER_LINES", 0 if style == "compact" else 120)
     timeout = integer("FINDER_TIMEOUT_SECONDS", 0)
     limit = integer("SNAPSHOT_LINES", 10)
     overlap = integer("OVERLAP_LINES", 1)
@@ -516,11 +615,22 @@ def monitor(pool):
         if any(option(key + suffix) for key in ("LOG", "WARNING_LOG", "ERROR_LOG")
                for suffix in ("", "_FINDER")):
             raise ValueError("use a separate action step for file mode and sequence mode")
+        compact = None
+        if style == "compact":
+            zone_name = option("SUMMARY_TIMEZONE", "UTC")
+            try:
+                zone = ZoneInfo(zone_name)
+            except (ZoneInfoNotFoundError, ValueError) as error:
+                raise ValueError(f"unknown summary-timezone: {zone_name}") from error
+            compact = CompactSequence(integer("SEQUENCE_HEARTBEAT_SECONDS", 300), target, zone, numbered, paths)
         return monitor_sequence(Path(root), expressions, heartbeat, target, timeout, limit, overlap,
-                                numbered, paths, pattern, marker, final_snapshots, final_limit, extras)
+                                numbered, paths, pattern, marker, final_snapshots, final_limit, extras, compact)
 
     if option("SEQUENCE_SORT") or option("SEQUENCE_GROUP_BY"):
         raise ValueError("sequence-sort and sequence-group-by require sequence mode")
+
+    if style == "compact":
+        raise ValueError("compact summaries require sequence mode")
 
     primary = configured_log("primary", "LOG", limit, overlap, final_limit, required=True)
     diagnostics = (

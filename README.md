@@ -45,10 +45,13 @@ Use separate invocations to run both modes in the same job.
 | `error-log` or `error-log-finder` | Omitted | Optional error log path or Bash path finder in file mode. |
 | `sequence-root` | Omitted | Root directory to scan in sequence mode. |
 | `sequence-patterns` | Omitted | Python regexes matched against complete paths relative to the sequence root. Use one per line, or an array in a config file. |
+| `sequence-summary-style` | `detailed` | Use `compact` for a one-row sequence timeline. |
+| `sequence-heartbeat-seconds` | `300` | Repeat a compact foreground row at this interval while the group stays foreground. `0` disables timed repeats. |
+| `summary-timezone` | `UTC` | IANA timezone for compact timestamps, such as `Australia/Adelaide`. |
 | `sequence-sort` | Built-in stage/substage ordering | Optional named capture sort directives. Use one per line, or an array in a config file. |
 | `sequence-group-by` | Omitted | Optional capture from `sequence-sort` that groups foreground logs. With built-in ordering, numbered stages supply the groups. |
 | `trigger-seconds` | `120` | Normal heartbeat interval in seconds. Minimum 1. |
-| `trigger-lines` | `120` | Report early after this many new lines in the primary log or across the sequence. Use `0` to disable the line-count trigger. |
+| `trigger-lines` | `120` (compact: `0`) | Report early after this many new lines in the primary log or across the sequence. Use `0` to disable the line-count trigger. |
 | `snapshot-lines` | `10` | Maximum excerpt lines per primary or sequence log. Some sequence discovery excerpts are capped at three lines. Use `0` for counts and rates only. |
 | `overlap-lines` | `1` | Previously reported lines to include in regular excerpts. Set to `0` for new lines only. Handoff and final tails do not use overlap. |
 | `diagnostic-snapshot-lines` | Same as `snapshot-lines` | Per-file excerpt limit for warning and error logs. Use `0` for counts and rates only. |
@@ -198,6 +201,39 @@ A `stop-pattern` can also end sequence mode when any matched log contains
 the pattern. Use a completion marker for a final read after the producer
 has closed its files. For workflows that do not need a final snapshot,
 the usual `cancel:` step is enough.
+
+### Compact sequence timeline
+
+Set `sequence-summary-style: compact` for a comma-separated progress
+timeline. With `snapshot-lines: 0`, regular updates contain no excerpts.
+
+```yaml
+sequence-summary-style: compact
+sequence-heartbeat-seconds: 300
+summary-timezone: Australia/Adelaide
+snapshot-lines: 0
+# trigger-lines: 100000  # Optional early update after a foreground burst
+```
+
+ALM prints the timezone and startup UTC offset once, followed by aligned
+timestamp, monitored time, foreground time and line count headers.
+Each row continues with the relative filename. Elapsed seconds use a
+five-digit minimum field and line counts use a six-digit minimum field.
+Timestamps omit the offset and follow the selected timezone's rules.
+
+Every newly discovered file gets a row in sequence order. A file found
+behind the current stage is marked as a late discovery. On handoff,
+the first row for the new foreground group includes the outgoing totals
+if they differ from the last foreground report. Other already-discovered
+files that gained lines are summarised together.
+
+A timed update repeats one representative foreground filename. Peer arrivals
+and line-count updates leave the timed schedule anchored to the foreground
+group's start. The line-count trigger is off by default in compact mode.
+When enabled, it uses new lines across the foreground group since the last
+foreground row. If both triggers are due together, they produce one row.
+`trigger-seconds` controls detailed output. Final reports still use the
+configured final snapshot selection and tail length.
 
 ### Custom sequence sorting
 
@@ -453,7 +489,7 @@ jobs:
 - **LibreLane overview** follows `runs/wokwi/flow.log`.
 - **LibreLane tool progress** shows excerpts from sequenced tool logs,
   including RC extraction and antenna-repair substeps.
-- **LibreLane progress and final tails** shows counts and timings during
+- **LibreLane progress and final tails** shows a compact timeline during
   the build. At shutdown it prints up to 50 trailing lines per foreground
   log and per extra file (`flow.log`, `warning.log` and `error.log`).
   Missing extra files are listed as unavailable.

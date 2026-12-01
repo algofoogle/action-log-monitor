@@ -9,6 +9,7 @@ sequence-sort:
   - corner text asc
 sequence-group-by: stage
 show-log-paths: true
+sequence-summary-style: compact
 snapshot-lines: 0
 final-snapshots: foreground
 final-snapshot-lines: 50
